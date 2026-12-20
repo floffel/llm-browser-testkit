@@ -605,25 +605,8 @@ impl ScenarioRunner {
         };
 
         let browser = Browser::new(launch_opts).context("failed to launch browser")?;
-        let tab = browser.new_tab().context("failed to open browser tab")?;
-        // Capture console errors + uncaught exceptions for the assert policy.
-        self.console
-            .install(&tab)
-            .context("failed to install browser console capture")?;
-        match (
-            self.config.browser_basic_auth_user.clone(),
-            self.config.browser_basic_auth_password.clone(),
-        ) {
-            (Some(username), Some(password)) if !username.is_empty() && !password.is_empty() => {
-                tab.authenticate(Some(username), Some(password))
-                    .context("failed to configure browser HTTP Basic Auth")?;
-                tab.enable_fetch(None, Some(true))
-                    .context("failed to enable browser HTTP authentication")?;
-            }
-            (None, None) => {}
-            _ => anyhow::bail!("browser Basic Auth requires both username and password"),
-        }
-        let _ = tab.set_default_timeout(self.timeout);
+        let mut tab = browser.new_tab().context("failed to open browser tab")?;
+        self.prepare_tab(&tab)?;
 
         // Start MCP server if configured
         #[cfg(feature = "mcp-server")]
@@ -682,6 +665,29 @@ impl ScenarioRunner {
                 self.emit_event(&TestEvent::TestStarted {
                     test: test.name.clone(),
                 });
+
+                // A RETRIED login test starts in a fresh browser context: the
+                // in-tab clear of the first attempt left a signed-in SPA able
+                // to restore its session (immosai #5200: every retry met a
+                // redirect away from the login form). A new context has no
+                // cookies, storage, sessionStorage or service worker. It
+                // replaces the shared tab for the rest of the run, because
+                // later tests ride the session this login creates. First
+                // attempts keep the cheaper clear (and the warm HTTP cache).
+                if attempt > 1 && self.test_logs_in(test) {
+                    match self.fresh_tab(&browser) {
+                        Ok(fresh) => {
+                            // Closing the old tab stops its SPA (token
+                            // refreshes, console events into the shared sink);
+                            // its emptied context is left to the browser's end.
+                            let old = std::mem::replace(&mut tab, fresh);
+                            let _ = old.close(false);
+                        }
+                        Err(e) => self.reporter.warn(format!(
+                            "retry: could not open a fresh browser context, reusing the tab: {e}"
+                        )),
+                    }
+                }
 
                 self.usage.reset_per_test();
                 self.console.clear();
@@ -763,6 +769,58 @@ impl ScenarioRunner {
         Ok(report)
     }
 
+    /// The per-tab setup every tab of a run gets: console capture, the
+    /// browser Basic Auth answer and the default timeout.
+    fn prepare_tab(&self, tab: &Tab) -> anyhow::Result<()> {
+        self.console
+            .install(tab)
+            .context("failed to install browser console capture")?;
+        match (
+            self.config.browser_basic_auth_user.clone(),
+            self.config.browser_basic_auth_password.clone(),
+        ) {
+            (Some(username), Some(password)) if !username.is_empty() && !password.is_empty() => {
+                tab.authenticate(Some(username), Some(password))
+                    .context("failed to configure browser HTTP Basic Auth")?;
+                tab.enable_fetch(None, Some(true))
+                    .context("failed to enable browser HTTP authentication")?;
+            }
+            (None, None) => {}
+            _ => anyhow::bail!("browser Basic Auth requires both username and password"),
+        }
+        let _ = tab.set_default_timeout(self.timeout);
+        Ok(())
+    }
+
+    /// A tab in a new browser context, prepared like the launch tab. Its
+    /// window size is not inherited, so the next test re-applies the viewport.
+    fn fresh_tab(&self, browser: &Browser) -> anyhow::Result<Arc<Tab>> {
+        let context = browser
+            .new_context()
+            .context("failed to create a browser context")?;
+        let tab = context
+            .new_tab()
+            .context("failed to open a tab in the new context")?;
+        self.prepare_tab(&tab)?;
+        self.applied_viewport.set((0, 0));
+        Ok(tab)
+    }
+
+    /// Whether `test` performs its own login (the gate of the per-test login
+    /// isolation in [`Self::run_test`]).
+    fn test_logs_in(&self, test: &TestGroup) -> bool {
+        let auto_navigate = test.auto_navigate.unwrap_or(self.config.auto_navigate);
+        auto_navigate && test_targets_login(&self.test_start_url(test), &test.steps)
+    }
+
+    /// The URL a test starts from (its own, the config's, or `/dashboard`).
+    fn test_start_url(&self, test: &TestGroup) -> String {
+        test.start_url
+            .clone()
+            .or_else(|| self.config.start_url.clone())
+            .unwrap_or_else(|| "/dashboard".to_owned())
+    }
+
     #[allow(clippy::too_many_lines, clippy::cast_possible_truncation)]
     fn run_test(&self, test: &TestGroup, tab: &Tab) -> TestRunResult {
         let base_url = test
@@ -785,11 +843,7 @@ impl ScenarioRunner {
         // previous test's page state.
         let auto_navigate = test.auto_navigate.unwrap_or(self.config.auto_navigate);
 
-        let start_url = test
-            .start_url
-            .clone()
-            .or_else(|| self.config.start_url.clone())
-            .unwrap_or_else(|| "/dashboard".to_owned());
+        let start_url = self.test_start_url(test);
 
         // Per-test state isolation for LOGIN tests: the tab is shared
         // across the file's tests, and a previous test's login persists
